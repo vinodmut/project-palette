@@ -96,6 +96,87 @@ bsub -q normal -gpu "num=1:mode=exclusive_process" \
 
 `%J` expands to the job ID in the output/error filenames.
 
+## Interactive sessions & reaching compute nodes
+
+Verified behaviors (tested on this cluster):
+
+- **Interactive GPU shell** — request the GPU in a single job; the allocation
+  *is* your shell. Use `-Is` from a real terminal (needs a TTY):
+  ```bash
+  bsub -q interactive -Is -gpu "num=1:mode=exclusive_process" -W 8:00 /bin/bash
+  ```
+  `-q interactive` is required for `-Is` (the `normal` queue rejects it);
+  conversely the `interactive` queue rejects plain batch jobs.
+- **Direct SSH to a compute node is BLOCKED**, even while you have a job running
+  there: the node's sshd only offers `publickey,gssapi-keyex,gssapi-with-mic`
+  and no node-to-node key/ticket is set up. SSH is also denied in the *reverse*
+  direction (compute → login), so a reverse-tunnel-to-the-system-sshd trick
+  can't even be established. The "grab a node then `ssh` into it" HPC habit does
+  not apply here.
+- **To observe a running batch job**, use LSF tools from the login node — no
+  SSH needed: `bpeek <id>` (live stdout/stderr), `bpeek -f <id>` (follow),
+  `bjobs -l <id>` (host + resource detail).
+
+## Containers without root (Docker / Podman / udocker / KServe)
+
+No root, not in the `docker` group, and `/etc/subuid`+`/etc/subgid` are **empty**
+for the user. Tested results on compute nodes:
+
+| Runtime | Result | Why |
+|---|---|---|
+| **Docker** | ❌ denied | daemon not usable by non-root; user not in `docker` group |
+| **Podman** | ⚠️ partial | binary works, but **cannot run containers** — see chain below |
+| **udocker** | ✅ **works, incl. GPU** | PRoot/Fakechroot — no daemon, no subuid, no userns mapping |
+
+### Podman — the verified failure chain
+`podman version`/`info`/`unshare` work *after* overriding its paths, but `pull`/
+`run` fail. Layers, in order hit:
+
+1. No `$XDG_RUNTIME_DIR` (`/run/user/<uid>` missing — batch jobs get no logind
+   session). Workaround: `export XDG_RUNTIME_DIR=/tmp/$(id -u)-pod/run`.
+2. RunRoot/GraphRoot hardcoded under root-owned `/run/user/<uid>`. Workaround:
+   `podman --root /tmp/$(id -u)-pod/graph --runroot /tmp/$(id -u)-pod/run ...`.
+3. No systemd user session. Workaround: `--cgroup-manager=cgroupfs` (warnings
+   only).
+4. **HARD BLOCK (admin-only): empty `/etc/subuid`/`/etc/subgid`.** Podman gets a
+   single UID (`container 0 → host <uid>`, size 1); any image needing a second
+   UID (e.g. `nobody`=65534 for `/home`) fails at unpack with
+   `lchown ...: invalid argument` / `insufficient UIDs ... in user namespace`.
+   Almost every real image needs >1 UID, so this blocks container execution
+   universally.
+
+**KServe is not achievable unprivileged here.** It needs a real Kubernetes
+(Kind/k3d = "k8s nodes are containers"), which needs a working rootless
+container runtime (Podman — blocked at layer 4) plus cgroup delegation and
+privileged GPU passthrough for pods. udocker runs single containers via PRoot
+and cannot host a kubelet, so it can't run k8s either.
+
+**Admin ask to unblock Podman** (and a shot at Kind/KServe):
+> Please add subordinate UID/GID ranges for `<user>` — e.g.
+> `<user>:1000000:65536` in both `/etc/subuid` and `/etc/subgid` on the compute
+> nodes — to enable rootless Podman.
+
+### udocker — the working path (verified GPU)
+Installs to home (shared across nodes), no admin needed:
+```bash
+pip3 install --user udocker          # one-time
+export PATH=$HOME/.local/bin:$PATH
+udocker install                      # fetches PRoot engines into ~/.udocker
+```
+Run a GPU container inside a job:
+```bash
+udocker pull nvidia/cuda:12.4.1-base-ubuntu22.04
+udocker create --name=cuda nvidia/cuda:12.4.1-base-ubuntu22.04
+udocker setup --nvidia cuda          # GPU passthrough
+udocker run cuda nvidia-smi          # A100 visible inside the container (verified)
+```
+For serving, the same flow with `vllm/vllm-openai` gives the OpenAI-compatible
+endpoint KServe would have exposed — minus the k8s control plane, which buys
+nothing on a single ephemeral LSF allocation.
+
+> Note: udocker's banner prints to stdout *after* the command output, so a
+> `| tail` can make real output look missing — capture full output to verify.
+
 ## Relevance to Palette
 
 The goal is to serve the fine-tuned designer/coder model on a cluster GPU and
